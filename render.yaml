@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: validador-token-unimedrp
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn app:app --workers 1 --threads 4 --bind 0.0.0.0:$PORT
+    healthCheckPath: /saude
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.7
+      - key: TOKEN_SENHA
+        sync: false          # o Render pede o valor no painel; não fica no repositório
