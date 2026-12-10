@@ -141,10 +141,10 @@ PAGINA = """<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>Validador de token (teste)</title>
 <style>body{{margin:0;font-family:Arial,sans-serif;background:#f4f6f8;color:#2b3544}}
 .faixa{{background:#fff4e5;color:#8a4b00;text-align:center;font-size:13px;padding:8px}}
-main{{max-width:640px;margin:40px auto;padding:0 20px}}.card{{background:#fff;border-radius:12px;padding:28px;
+main{{max-width:900px;margin:40px auto;padding:0 20px}}.card{{background:#fff;border-radius:12px;padding:28px;
 box-shadow:0 1px 3px rgba(0,0,0,.08)}}h1{{font-size:22px;margin:0 0 16px}}.ok{{color:#1d6b40}}.erro{{color:#a32329}}
-table{{border-collapse:collapse;width:100%;margin-top:12px}}td{{padding:8px 0;border-bottom:1px solid #eef1f4;font-size:15px}}
-td:first-child{{color:#6b7684;width:45%}}code{{background:#eef1f4;padding:2px 6px;border-radius:4px}}</style></head>
+table{{border-collapse:collapse;width:100%;margin-top:12px}}td{{padding:8px 6px 8px 0;border-bottom:1px solid #eef1f4;font-size:14px;word-break:break-all;vertical-align:top}}
+td:first-child{{color:#6b7684;width:32%;word-break:normal}}code{{background:#eef1f4;padding:2px 6px;border-radius:4px}}</style></head>
 <body><div class="faixa">Ambiente de TESTE da integração. Nenhum dado é gravado. Use CRMs de teste.</div>
 <main><div class="card">{corpo}</div></main></body></html>"""
 
@@ -180,10 +180,98 @@ def acesso_get():
                                "(formulário com o campo <code>token</code>), não por link.</p>"), 405
 
 
+def _campos():
+    """Campos do POST: formulário normal ou, se vier JSON, o JSON."""
+    dados = dict(request.form)
+    if not dados:
+        dados = {k: str(v) for k, v in (request.get_json(silent=True) or {}).items()}
+    return dados
+
+
+def _hex(b):
+    return b.hex() if b else "(vazio)"
+
+
+def _linha(rotulo, valor, destaque=False):
+    estilo = ' style="background:#e7f4ec"' if destaque else ""
+    return f"<tr><td>{html.escape(rotulo)}</td><td><code{estilo}>{html.escape(valor)}</code></td></tr>"
+
+
+def depurar(dados):
+    """Modo de depuração: o parceiro manda também crm e datahora; recalculamos o token com o mesmo IV."""
+    token = dados.get("token", "")
+    crm = dados.get("crm", "").strip()
+    datahora = dados.get("datahora", "").strip()
+    senha = os.environ.get("TOKEN_SENHA", "")
+    claro = f"{crm}|{datahora}"
+    linhas_ = [
+        _linha("crm (recebido)", repr(dados.get("crm", ""))),
+        _linha("datahora (recebida)", repr(dados.get("datahora", ""))),
+        _linha("Texto claro esperado", claro),
+        _linha("Texto claro em bytes (hex)", claro.encode().hex()),
+        _linha("Campos recebidos no POST", ", ".join(sorted(dados)) or "(nenhum)"),
+        _linha("Content-Type", request.content_type or "(nenhum)"),
+        _linha("tokenRecebido (exato, entre aspas)", repr(token)),
+        _linha("Tamanho do tokenRecebido", f"{len(token)} caracteres"),
+    ]
+    problemas = []
+    if not (crm.isdigit() and len(datahora) == 14 and datahora.isdigit()):
+        problemas.append("crm deve ter só dígitos e datahora exatamente 14 dígitos (yyyyMMddHHmmss).")
+    try:
+        bruto = decodificar(token)
+    except Invalido as e:
+        bruto = b""
+        problemas.append(f"tokenRecebido: {e.args[0]}")
+    iv = bruto[:12]
+    k = chave(senha)
+    linhas_ += [
+        _linha("Chave AES derivada (PBKDF2, hex: só início e fim)", f"{k.hex()[:8]}...{k.hex()[-4:]}"),
+        _linha("Bytes do tokenRecebido após Base64", f"{len(bruto)} (esperado {12 + len(claro.encode()) + 16} = "
+                                                     f"IV 12 + texto {len(claro.encode())} + tag 16)"),
+        _linha("IV recebido (12 primeiros bytes, hex)", _hex(iv)),
+        _linha("Cifra recebida (hex)", _hex(bruto[12:-16])),
+        _linha("Tag recebida (16 últimos bytes, hex)", _hex(bruto[-16:])),
+    ]
+    if len(iv) == 12 and claro:
+        ct = AESGCM(k).encrypt(iv, claro.encode(), None)
+        recalculado = base64.b64encode(iv + ct).decode()
+        igual = recalculado == token.strip()
+        linhas_ += [
+            _linha("Cifra recalculada (hex)", _hex(ct[:-16]), _hex(ct[:-16]) == _hex(bruto[12:-16])),
+            _linha("Tag recalculada (hex)", _hex(ct[-16:]), _hex(ct[-16:]) == _hex(bruto[-16:])),
+            _linha("tokenRecalculado (mesmo IV do recebido)", recalculado, igual),
+            _linha("tokenRecebido == tokenRecalculado", "SIM" if igual else "NÃO", igual),
+        ]
+        if not igual:
+            if bruto[12:-16] != ct[:-16] and len(bruto) == len(iv + ct):
+                problemas.append("Mesmo tamanho, mas cifra diferente: a chave AES ou o texto claro são diferentes "
+                                 "(compare a chave derivada e o texto claro em hex).")
+            elif len(bruto) != len(iv + ct):
+                problemas.append("Tamanho diferente do esperado: o IV não tem 12 bytes, falta a tag, "
+                                 "ou o texto claro cifrado é outro.")
+            if bruto:
+                problemas.append(diagnostico(bruto, senha))
+    try:
+        claro_rec = AESGCM(k).decrypt(bruto[:12], bruto[12:], None).decode("utf-8", "replace") if bruto else ""
+        linhas_.append(_linha("tokenRecebido descriptografado", claro_rec, True))
+    except Exception:
+        linhas_.append(_linha("tokenRecebido descriptografado", "falhou (chave/IV/tag não batem)"))
+    prob = "".join(f"<li>{html.escape(p)}</li>" for p in problemas)
+    corpo = ("<h1>Depuração do token</h1><p>Modo temporário: recebemos crm e datahora junto com o token e "
+             "recalculamos o token com o mesmo IV. Não usar com dados reais.</p>"
+             + (f"<ul class='erro'>{prob}</ul>" if prob else "<p class='ok'><b>Tudo confere.</b></p>")
+             + "<table>" + "".join(linhas_) + "</table>")
+    return PAGINA.format(corpo=corpo)
+
+
 @app.post("/acesso")
 def acesso():
+    dados = _campos()
+    if dados.get("crm") or dados.get("datahora"):
+        app.logger.info("modo depuração crm=%s", dados.get("crm"))
+        return depurar(dados)
     try:
-        det = validar(request.form.get("token", ""))
+        det = validar(dados.get("token", ""))
     except Invalido as e:
         motivo = html.escape(str(e.args[0]))
         extra = linhas(e.args[1]) if len(e.args) > 1 else ""
