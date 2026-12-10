@@ -54,6 +54,45 @@ def decodificar(token):
         raise Invalido("O token não é um Base64 válido.")
 
 
+def _abre(chave_aes, bruto, iv=12):
+    try:
+        return AESGCM(chave_aes).decrypt(bruto[:iv], bruto[iv:], None)
+    except Exception:
+        return None
+
+
+def diagnostico(bruto, senha):
+    """Tenta os erros de implementação mais comuns para dizer ao parceiro o que corrigir."""
+    n = len(bruto)
+    if bruto and all(c in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=_-" for c in bruto):
+        return ("Diagnóstico: o conteúdo decodificado também é Base64. O token foi codificado em Base64 duas "
+                "vezes; envie base64_encode(IV + cifra + tag) uma vez só.")
+    pb = lambda s: hashlib.pbkdf2_hmac("sha256", s, SALT.encode(), ITERACOES, 32)
+    tentativas = [
+        ("a chave combinada foi lida com quebra de linha ou espaço no fim (use trim)",
+         [pb((senha + x).encode()) for x in ("\n", "\r\n", " ")]),
+        ("o hash_pbkdf2 foi chamado sem o último parâmetro true (saída em hex em vez de binária)",
+         [hashlib.pbkdf2_hmac("sha256", senha.encode(), SALT.encode(), ITERACOES, 32).hex()[:32].encode()]),
+        ("a chave AES foi a própria senha, sem passar pelo PBKDF2", [senha.encode()[:32].ljust(32, b"\0")]),
+        ("o salt usado não é 'UnimedRP-demonstrativo-v1' (ex.: salt vazio)",
+         [hashlib.pbkdf2_hmac("sha256", senha.encode(), b"", ITERACOES, 32)]),
+    ]
+    try:
+        tentativas.append(("a chave combinada foi convertida de hex para bytes; ela entra como texto",
+                           [pb(bytes.fromhex(senha))]))
+    except ValueError:
+        pass
+    for motivo, chaves in tentativas:
+        if any(_abre(k, bruto) for k in chaves):
+            return f"Diagnóstico: {motivo}."
+    if _abre(chave(senha), bruto, 16):
+        return "Diagnóstico: o IV tem 16 bytes; no AES-GCM use random_bytes(12)."
+    if n >= 32 + 16 + 1 and _abre(chave(senha), bruto, 32):
+        return "Diagnóstico: o IV tem 32 bytes; no AES-GCM use random_bytes(12) (32 é o tamanho da chave, não do IV)."
+    return (f"Token com {n} bytes depois do Base64. Confira: chave combinada idêntica (texto, sem espaços), "
+            "salt 'UnimedRP-demonstrativo-v1', 200000 iterações, IV de 12 bytes, ordem IV + cifra + tag.")
+
+
 def validar(token):
     senha = os.environ.get("TOKEN_SENHA", "")
     if not senha:
@@ -66,8 +105,7 @@ def validar(token):
     try:
         claro = AESGCM(chave(senha)).decrypt(bruto[:12], bruto[12:], None)
     except InvalidTag:
-        raise Invalido("Falha ao descriptografar: chave diferente, salt/iterações diferentes, "
-                       "ou IV/tag fora da ordem IV + cifra + tag.")
+        raise Invalido("Falha ao descriptografar. " + diagnostico(bruto, senha))
     texto = claro.decode("utf-8", "replace")
     m = FORMATO.match(texto)
     if not m:
